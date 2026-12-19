@@ -1,0 +1,4 @@
+# Never commit personal data
+*.json
+!manifest.webmanifest
+.DS_Store
