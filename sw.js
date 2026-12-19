@@ -1,5 +1,5 @@
 /* Offline support. Network first so updates show up, cache as the fallback. */
-const CACHE = 'ledger-v1';
+const CACHE = 'ledger-v2';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)));

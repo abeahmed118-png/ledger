@@ -140,17 +140,66 @@ function render() {
   $('#view').innerHTML = VIEWS[ui.tab]();
 }
 
+/* ---------- locked site data ---------- */
+let vaultCache;
+async function getVault() {
+  if (vaultCache !== undefined) return vaultCache;
+  try {
+    const res = await fetch('data.vault', { cache: 'no-store' });
+    vaultCache = res.ok ? await res.json() : null;
+  } catch { vaultCache = null; }
+  return vaultCache;
+}
+const normPass = (p) => String(p).normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function unlockVault(pass) {
+  const v = await getVault();
+  if (!v) throw new Error('No locked data on this site.');
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(normPass(pass)), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(v.salt), iterations: v.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  let plain;
+  try { plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(v.iv) }, key, b64(v.ct)); }
+  catch { throw new Error('That passphrase didn\'t work.'); }
+  return normalize(JSON.parse(new TextDecoder().decode(plain)));
+}
+const unlockFields = () => `
+    <label class="field"><span>Passphrase</span><input type="password" name="pass" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+    <p class="form-hint">Not case sensitive. Your device remembers your data after this, so you only do it once.</p>
+    <button class="btn primary block" type="submit">Unlock my data</button>`;
+const unlockForm = (id) => `<form class="unlock" data-form="${id}">${unlockFields()}</form>`;
+const useUnlocked = (data) => { db = data; save(); closeSheet(); ui.tab = 'home'; ui.month = monthKey(todayStr()); render(); toast('Your data is loaded'); };
+async function submitUnlock(form, after) {
+  const btn = form.querySelector('[type=submit]');
+  const pass = new FormData(form).get('pass');
+  if (!pass) return;
+  btn.disabled = true; btn.textContent = 'Unlocking\u2026';
+  try {
+    const data = await unlockVault(pass);
+    form.reset();
+    after(data);
+  } catch (err) {
+    toast(err.message);
+    btn.disabled = false; btn.textContent = 'Unlock my data';
+    form.querySelector('input').select();
+  }
+}
+
 function renderWelcome() {
   document.body.classList.add('welcome');
   $('#title').textContent = 'Ledger';
-  $('#view').innerHTML = `
+  const draw = (hasVault) => {
+    if (db) return;
+    $('#view').innerHTML = `
     <section class="card welcome-card">
       <div class="logo-mark">${ICON.logo}</div>
       <h2>Your money, at a glance</h2>
-      <p class="muted">Track spending, bills and income from your phone. Your data stays on this device and is never uploaded.</p>
-      <button class="btn primary block" data-action="import">Import my data file</button>
-      <button class="btn block" data-action="start-fresh">Start fresh</button>
+      <p class="muted">${hasVault ? 'Enter your passphrase to load your data onto this device.' : 'Track spending, bills and income from your phone. Your data stays on this device and is never uploaded.'}</p>
+      ${hasVault ? unlockForm('unlock') + '<div class="welcome-alt"><button class="link" data-action="import">Import a file</button><button class="link" data-action="start-fresh">Start fresh</button></div>'
+        : '<button class="btn primary block" data-action="import">Import my data file</button><button class="btn block" data-action="start-fresh">Start fresh</button>'}
     </section>`;
+  };
+  draw(!!vaultCache);
+  if (vaultCache === undefined) getVault().then((v) => draw(!!v));
 }
 
 function monthSwitch() {
@@ -365,6 +414,7 @@ function viewSettings() {
       <div class="sheet-actions">
         <button class="btn" data-action="export">Export backup</button>
         <button class="btn" data-action="import">Import a file</button>
+        ${vaultCache ? '<button class="btn" data-action="reload-vault">Reload my locked data from the site</button>' : ''}
         <button class="btn danger" data-action="reset">Erase all data on this device</button>
       </div>
       <p class="note">${db.transactions.length} transactions, ${db.recurring.length} bills and income items, ${db.categories.length} categories.</p>
@@ -596,6 +646,12 @@ const actions = {
     if (!confirm('Erase every transaction, bill and setting on this device? Export a backup first if you might want them back.')) return;
     localStorage.removeItem(KEY); db = null; ui.tab = 'home'; render();
   },
+  'reload-vault': () => {
+    openSheet('Reload locked data', `<p class="note" style="margin-top:0">This replaces everything on this device with the locked copy on the site. Export a backup first if you've added anything you want to keep.</p>` + unlockFields(), (fd, form) => {
+      submitUnlock(form, (data) => { if (confirm('Replace the data on this device with the locked copy?')) useUnlocked(data); });
+      return false;
+    }, (form) => form.querySelector('input').focus());
+  },
   'start-fresh': () => { db = freshData(); save(); ui.tab = 'plan'; render(); toast('Set your budgets to get started'); },
   'sheet-close': () => closeSheet(),
   undo: () => { const f = undoFn; undoFn = null; $('#toast').classList.remove('show'); f?.(); },
@@ -627,7 +683,13 @@ document.addEventListener('change', (e) => {
 });
 
 document.addEventListener('submit', (e) => {
-  if (e.target.dataset?.form === 'account') {
+  const f = e.target.dataset?.form;
+  if (f === 'unlock') {
+    e.preventDefault();
+    submitUnlock(e.target, useUnlocked);
+    return;
+  }
+  if (f === 'account') {
     e.preventDefault();
     const name = String(new FormData(e.target).get('name') || '').trim();
     if (name && !db.accounts.includes(name)) { db.accounts.push(name); save(); render(); toast('Added'); }
@@ -649,6 +711,7 @@ $('#import-file').addEventListener('change', async (e) => {
 });
 
 render();
+getVault().then(() => { if (db && ui.tab === 'settings') render(); });
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
